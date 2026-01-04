@@ -1,0 +1,14 @@
+# Локальные виртуальные окружения
+.venv/
+.venv-wsl/
+
+# Кэш Python
+__pycache__/
+*.pyc
+
+# Настоящий .env с токенами не коммитим, используем .env.example
+.env
+
+# IDE
+.vscode/
+.idea/
