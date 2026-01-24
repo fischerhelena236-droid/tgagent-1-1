@@ -43,6 +43,7 @@ SIMPLE_MEMO_PROMPT = """
 3. Констатирующая часть (факты и анализ, опора на исходный документ и при необходимости на НПА).
 4. Выводы и предложения.
 5. Подпись должностного лица (ФИО, должность, дата).
+6. Приложение (если есть).
 
 ## 3. ТРЕБОВАНИЯ К КАЧЕСТВУ
 1. **Проверка на НПА:** Все формулировки должны проверяться на соответствие действующему законодательству РФ.
@@ -60,6 +61,13 @@ SIMPLE_MEMO_PROMPT = """
 4. Внутри аналитической части и выводов важные слова и фразы (например, **«не являются»**, **«подлежит дополнению»**) тоже выделяй полужирным для акцента.
 5. Для перечней используй отдельные строки, начинающиеся со знака «*» (маркированные пункты).
 6. Для пометки полужирного текста используй разметку `**так**` (двойные звёздочки вокруг фрагмента); в итоговом документе звёздочки не должны быть видны, должен остаться только выделенный текст.
+
+## 5. ПРИЛОЖЕНИЕ (ЕСЛИ ЕСТЬ)
+1. Если во входных данных присутствует раздел `=== ПРИЛОЖЕНИЯ К ЗАПИСКЕ ===` с перечнем документов, в конце итоговой служебной записки ОБЯЗАТЕЛЬНО добавь отдельный раздел **«Приложение»**.
+2. В разделе «Приложение» перечисли все документы из блока `=== ПРИЛОЖЕНИЯ К ЗАПИСКЕ ===` в отдельном списке по одному документу в строке.
+3. Для каждого документа используй формат, близкий к шаблону: `1. [Название документа] — [количество листов/формат]`.
+4. Не придумывай новые документы и не удаляй документы, указанные во входном разделе `=== ПРИЛОЖЕНИЯ К ЗАПИСКЕ ===`. Если информация о количестве листов или формате во входных данных отсутствует, оставь только название документа.
+5. Если раздел `=== ПРИЛОЖЕНИЯ К ЗАПИСКЕ ===` во входных данных отсутствует, не добавляй раздел «Приложение» в итоговую записку.
 """.strip()
 
 
@@ -78,6 +86,7 @@ COMPLEX_MEMO_PROMPT = """
 4. Анализ нормативно-правовой базы (если применимо), со ссылками на НПА.
 5. Выводы и предложения (варианты решений, оценка рисков и преимуществ).
 6. Подпись должностного лица.
+7. Приложение (если есть).
 
 ## 3. ТРЕБОВАНИЯ
 1. Структура и логика изложения должны быть чёткими и последовательными.
@@ -92,6 +101,13 @@ COMPLEX_MEMO_PROMPT = """
 3. Внутри текста используй полужирное выделение для ключевых фраз и терминов, как в образце: ссылки на постановления, формулировки выводов и т.п.
 4. Для перечислений внутри разделов используй отдельные строки, можно с началом `*` для каждого пункта.
 5. Для пометки полужирного текста используй разметку `**так**`; в итоговом документе звёздочки не должны быть видны, должен остаться только выделенный текст.
+
+## 5. ПРИЛОЖЕНИЕ (ЕСЛИ ЕСТЬ)
+1. Если во входных данных присутствует раздел `=== ПРИЛОЖЕНИЯ К ЗАПИСКЕ ===` с перечнем документов, в конце сложной служебной записки ОБЯЗАТЕЛЬНО добавь отдельный раздел **«Приложение»**.
+2. В разделе «Приложение» перечисли все документы из блока `=== ПРИЛОЖЕНИЯ К ЗАПИСКЕ ===` в виде нумерованного перечня.
+3. Для каждого документа используй формат, близкий к шаблону: `1. [Название документа] — [количество листов/формат]`.
+4. Не придумывай новые документы и не удаляй документы, указанные во входном разделе `=== ПРИЛОЖЕНИЯ К ЗАПИСКЕ ===`. Если информация о количестве листов или формате во входных данных отсутствует, оставь только название документа.
+5. Если раздел `=== ПРИЛОЖЕНИЯ К ЗАПИСКЕ ===` во входных данных отсутствует, не добавляй раздел «Приложение» в итоговую сложную записку.
 """.strip()
 
 
@@ -185,9 +201,30 @@ class GroqClient:
 
         headers = {"Authorization": f"Bearer {self.api_key}"}
 
-        async with httpx.AsyncClient(timeout=self.timeout) as client:
-            response = await client.post(url, headers=headers, data=payload, files=files)
-        response.raise_for_status()
+        try:
+            async with httpx.AsyncClient(timeout=self.timeout) as client:
+                response = await client.post(url, headers=headers, data=payload, files=files)
+            response.raise_for_status()
+        except httpx.HTTPStatusError as exc:  # noqa: PERF203
+            response_obj = getattr(exc, "response", None)
+            status_code = getattr(response_obj, "status_code", None)
+
+            try:
+                error_body = response_obj.text if response_obj is not None else "<no response>"
+            except Exception:  # pylint: disable=broad-except
+                error_body = "<error while reading response body>"
+
+            try:
+                LOGGER.error(
+                    "Groq ASR transcription failed (status=%s, model=%s): %s",
+                    status_code,
+                    self.model,
+                    (error_body or "").strip()[:2000],
+                )
+            except Exception:  # pylint: disable=broad-except
+                pass
+
+            raise
 
         body = response.json()
         text = body.get("text")
@@ -248,9 +285,11 @@ class _BrokenGroqChatClient:
             "",
             "Ниже приведён текст служебной записки, подготовленный ИИ. ",
             (
-                "Проверь юридическую корректность, при необходимости перепиши отдельные формулировки, чтобы они "
-                "соответствовали требованиям промта и действующему законодательству РФ. Верни только окончательный "
-                "текст служебной записки без комментариев и пояснений."
+                "Проверь юридическую корректность и полноту обоснования, при необходимости перепиши отдельные формулировки, чтобы они "
+                "соответствовали требованиям промта и действующему законодательству РФ. В констатирующей части и в выводах используй уже указанные "
+                "в материалах нормативные акты для усиления доказательной базы: при необходимости добавляй формулировки со ссылками на конкретные нормы "
+                "и краткие цитаты с указанием источника. Предложения и мероприятия, особенно в разделе 3.2, оформи в сдержанной, нейтральной, "
+                "рекомендательной форме. Верни только окончательный текст служебной записки без комментариев и пояснений."
             ),
             "",
             "=== ТЕКСТ СЛУЖЕБНОЙ ЗАПИСКИ ===",
@@ -455,9 +494,13 @@ class GroqChatClient:
         legal_model: Optional[str] = None,
         fallback_models: Optional[list[str]] = None,
         timeout: float = 60.0,
+        secondary_api_key: Optional[str] = None,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.api_key = api_key
+        # Дополнительный API-ключ Groq для распределения нагрузки по минутным лимитам
+        # (например, для части шагов пайплайна служебной записки).
+        self.secondary_api_key = secondary_api_key
 
         normalized_model = self._normalize_model_name(model) or model
         normalized_legal_model = self._normalize_model_name(legal_model)
@@ -476,6 +519,33 @@ class GroqChatClient:
         # Краткие уведомления о переключении между моделями Groq.
         self.recent_model_warnings: list[str] = []
 
+        # Последняя фактически использованная модель (для логов).
+        self.last_used_model: Optional[str] = None
+
+        # Последний контекст вызова для ключевых команд (1/2/3/4) для последующего debug-анализа.
+        # Ключи: "cmd1", "cmd2", "cmd3", "cmd4"; значения: dict с полями
+        # {"title", "system_prompt", "user_content", "response_text"}.
+        self.last_command_context: dict[str, dict[str, str]] = {}
+
+        self._current_usage: dict[str, int] = {}
+
+    def reset_usage_counters(self) -> None:
+        self._current_usage = {}
+
+    def get_usage_counters(self) -> dict[str, int]:
+        return dict(self._current_usage)
+
+    def _accumulate_usage_from_body(self, body: dict) -> None:
+        if not isinstance(body, dict):
+            return
+        usage = body.get("usage") or {}
+        if not isinstance(usage, dict):
+            return
+        for key in ("prompt_tokens", "completion_tokens", "total_tokens"):
+            value = usage.get(key)
+            if isinstance(value, int):
+                self._current_usage[key] = self._current_usage.get(key, 0) + value
+
         debug_path = (os.getenv("GROQ_DEBUG_MD_FILE") or "").strip()
         if debug_path:
             base_dir = os.path.dirname(os.path.abspath(__file__))
@@ -490,6 +560,21 @@ class GroqChatClient:
                 instructions_path = os.path.join(base_dir, instructions_path)
         self.debug_instructions_md_path = instructions_path
 
+    def _get_short_model_label(self) -> str:
+        """Вернуть короткое имя модели для логов (например, Lama70B, GPT120B)."""
+
+        model_name = self.last_used_model or self.model or ""
+        if not model_name:
+            return "unknown-model"
+
+        short = model_name.split("/")[-1]
+        lower = short.lower()
+        if "llama" in lower and "70b" in lower:
+            return "Lama70B"
+        if "gpt-oss-120b" in lower:
+            return "GPT120B"
+        return short
+
     def consume_model_warnings(self) -> list[str]:
         """Вернуть и очистить накопленные предупреждения о переключении моделей."""
 
@@ -497,20 +582,29 @@ class GroqChatClient:
         self.recent_model_warnings.clear()
         return warnings
 
-    async def _chat_completion_with_fallback(self, payload: dict) -> dict:
-        """Выполнить запрос к чат-модели Groq с поддержкой fallback-моделей."""
+    async def _chat_completion_with_fallback(self, payload: dict, api_key: Optional[str] = None) -> dict:
+        """Выполнить запрос к чат-модели Groq с поддержкой fallback-моделей.
+
+        Параметр api_key позволяет при необходимости выполнить запрос через
+        альтернативный ключ (второй аккаунт Groq), чтобы распределить
+        минутные лимиты между аккаунтами.
+        """
 
         url = f"{self.base_url}/chat/completions"
 
         models_chain: list[str] = [self.model] + list(self.fallback_models or [])
         last_exc: Optional[Exception] = None
 
+        effective_api_key = api_key or self.api_key
+        if not effective_api_key:
+            raise RuntimeError("Groq API key is not configured")
+
         for idx, model_name in enumerate(models_chain):
             payload_with_model = dict(payload)
             payload_with_model["model"] = model_name
 
             headers = {
-                "Authorization": f"Bearer {self.api_key}",
+                "Authorization": f"Bearer {effective_api_key}",
                 "Content-Type": "application/json",
             }
 
@@ -518,6 +612,9 @@ class GroqChatClient:
                 async with httpx.AsyncClient(timeout=self.timeout) as client:
                     response = await client.post(url, headers=headers, json=payload_with_model)
                 response.raise_for_status()
+                body = response.json()
+
+                self.last_used_model = model_name
 
                 if idx > 0:
                     warning = (
@@ -526,10 +623,37 @@ class GroqChatClient:
                         "или достигнут лимит запросов."
                     )
                     self.recent_model_warnings.append(warning)
-                return response.json()
+
+                self._accumulate_usage_from_body(body)
+                return body
             except httpx.HTTPStatusError as exc:  # noqa: PERF203
                 last_exc = exc
-                status_code = getattr(getattr(exc, "response", None), "status_code", None)
+                response_obj = getattr(exc, "response", None)
+                status_code = getattr(response_obj, "status_code", None)
+
+                # Подробно логируем тело ответа Groq при ошибках, чтобы понять причину 400.
+                try:
+                    error_body = response_obj.text if response_obj is not None else "<no response>"
+                except Exception:  # pylint: disable=broad-except
+                    error_body = "<error while reading response body>"
+
+                # Для ошибок, которые мы можем обработать переходом на резервную модель,
+                # понижаем уровень логирования до WARNING. ERROR оставляем только
+                # для окончательных сбоев, когда fallback недоступен или не помогает.
+                try:
+                    log_fn = LOGGER.error
+                    if status_code in (429, 404, 500) and idx + 1 < len(models_chain):
+                        log_fn = LOGGER.warning
+                    log_fn(
+                        "Groq chat completion failed (status=%s, model=%s): %s",
+                        status_code,
+                        model_name,
+                        (error_body or "").strip()[:2000],
+                    )
+                except Exception:  # pylint: disable[broad-except]
+                    # Если даже логирование не удалось, не прерываем дальнейшую обработку.
+                    pass
+
                 if status_code in (429, 404, 500) and idx + 1 < len(models_chain):
                     await asyncio.sleep(1.0)
                     continue
@@ -551,33 +675,114 @@ class GroqChatClient:
         system_prompt: str,
         user_content: str,
         response_text: Optional[str],
+        skip_output: bool = False,
     ) -> None:
-        """Записать в Markdown полный запрос к модели и ответ.
+        """Записать в Markdown запрос к модели и (опционально) её ответ.
 
         Файл задаётся переменной окружения GROQ_DEBUG_MD_FILE. Если она пустая,
         логирование отключено.
         """
 
-        if not getattr(self, "debug_md_path", ""):
-            return
-
         try:
-            timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-            parts = [
-                f"\n\n## {title} ({timestamp})\n",
-                "\n### ВХОД 1: System prompt (инструкции для ИИ)\n",
+            timestamp = datetime.now().strftime("%Y-%m-%d %H.%M")
+
+            try:
+                model_label = self._get_short_model_label()
+            except Exception:  # pylint: disable=broad-except
+                model_label = getattr(self, "model", "") or "unknown-model"
+
+            lower_title = (title or "").lower()
+            if "command3" in lower_title or "report" in lower_title:
+                command_label = "Команда 3"
+            elif "command4" in lower_title or "copilot2" in lower_title:
+                command_label = "Команда 4"
+            else:
+                command_label = "Команда 1/2"
+
+            # Определяем логический номер команды для last_command_context.
+            cmd_key: Optional[str] = None
+            if "command4" in lower_title or "copilot2" in lower_title:
+                cmd_key = "cmd4"
+            elif "command3" in lower_title or "report" in lower_title:
+                cmd_key = "cmd3"
+            elif "mode=simple" in lower_title:
+                cmd_key = "cmd1"
+            elif "mode=complex" in lower_title:
+                cmd_key = "cmd2"
+            elif "command1/2" in lower_title or "memo generation" in lower_title or "memo refinement" in lower_title:
+                # Запасной вариант: считаем как первую команду, если явного режима нет.
+                cmd_key = "cmd1"
+
+            if cmd_key:
+                try:
+                    self.last_command_context[cmd_key] = {
+                        "title": title,
+                        "system_prompt": system_prompt,
+                        "user_content": user_content,
+                        "response_text": response_text or "",
+                    }
+                except Exception:  # pylint: disable=broad-except
+                    # Ошибки при сохранении debug-контекста не должны ломать основной поток.
+                    pass
+
+            header_line = f"\n\n## {timestamp} {model_label} {command_label}\n"
+
+            # Пытаемся дополнительно подсветить в логе, какие DOC-файлы были источниками.
+            # Для этого извлекаем раздел "=== ПРИЛОЖЕНИЯ К ЗАПИСКЕ ===" из user_content
+            # (он формируется на основе файлов из папки DOC и переменных окружения).
+            doc_debug_block = ""
+            try:
+                marker = "=== ПРИЛОЖЕНИЯ К ЗАПИСКЕ ==="
+                idx = user_content.find(marker)
+                if idx != -1:
+                    tail = user_content[idx + len(marker) :]
+                    # Ищем следующий раздел уровня "===" (если есть), чтобы не захватить лишний текст.
+                    next_marker_idx = tail.find("=== ")
+                    section = tail[:next_marker_idx] if next_marker_idx != -1 else tail
+                    section = section.strip()
+                    if section:
+                        doc_debug_block = (
+                            "=== DEBUG: ИСХОДНЫЕ ДОКУМЕНТЫ (по разделу 'ПРИЛОЖЕНИЯ К ЗАПИСКЕ') ===\n"
+                            + section
+                            + "\n\n"
+                        )
+            except Exception:  # pylint: disable=broad-except
+                doc_debug_block = ""
+
+            input_parts = [
+                header_line,
+                "\n### Вход\n",
                 "```text\n",
-                system_prompt,
-                "\n```\n",
-                "\n### ВХОД 2: User content (данные от пользователя)\n",
-                "```text\n",
-                user_content,
-                "\n```\n",
-                "\n### ВЫХОД: Model response (ответ ИИ)\n",
-                "```text\n",
-                response_text or "[no response]",
-                "\n```\n",
             ]
+
+            if doc_debug_block:
+                input_parts.append(doc_debug_block)
+
+            input_parts.extend(
+                [
+                    "=== SYSTEM PROMPT ===\n",
+                    system_prompt,
+                    "\n\n=== USER CONTENT ===\n",
+                    user_content,
+                    "\n```\n",
+                ]
+            )
+
+            # Если путь к debug-файлу не настроен, только обновляем last_command_context.
+            if not getattr(self, "debug_md_path", ""):
+                return
+
+            parts = list(input_parts)
+
+            if not skip_output:
+                parts.extend(
+                    [
+                        "\n### Выход\n",
+                        "```text\n",
+                        response_text or "[no response]",
+                        "\n```\n",
+                    ]
+                )
 
             os.makedirs(os.path.dirname(self.debug_md_path), exist_ok=True)
             with open(self.debug_md_path, "a", encoding="utf-8") as f:
@@ -591,6 +796,7 @@ class GroqChatClient:
         system_prompt: str,
         user_content: str,
         response_text: Optional[str],
+        command_number: Optional[int] = None,
     ) -> None:
         # Запускаем анализ, если включён хотя бы один из логов
         if not (
@@ -602,14 +808,20 @@ class GroqChatClient:
         analysis_system_prompt = (
             "Ты аналитик работы ИИ. Тебе дан system prompt, user content и ответ модели. "
             "Проанализируй, КАК именно модель применила инструкции и исходные данные. "
-            "Отвечай по-русски, строго по пунктам:\n\n"
-            "1) Перечисли все входные источники, которые видны в user content: промт, исходные тексты документов, перечень приложений и т.п. "
+            "Отвечай по-русски. Структуру ответа оформи строго в виде нумерованных пунктов 1–5 "
+            "с жирными заголовками, как в примере ниже:\n\n"
+            "1. **Входные источники**:\n"
+            "   - Перечисли все входные источники, которые видны во входных данных: system prompt, user content, исходные тексты документов, перечень приложений и т.п. "
             "Кратко подпиши, что это за блоки.\n"
-            "2) Для каждого источника объясни, как он использован в ответе: какие части текста перенесены почти дословно, какие сокращены, "
+            "2. **Использование источников**:\n"
+            "   - Для каждого источника объясни, как он использован в ответе: какие части текста перенесены почти дословно, какие сокращены, "
             "переформулированы или объединены. Если какой-то источник почти не использован — скажи об этом.\n"
-            "3) Опиши структурные изменения: что модель добавила или изменила в структуре документа (шапка, заголовки разделов, выводы, перечни и т.п.).\n"
-            "4) Отдельно укажи, появились ли новые факты, которых нет во входных данных. Если появились — перечисли их; если нет — так и напиши.\n"
-            "5) Оцени степень отличия выхода от входа: \"почти без изменений\", \"умеренные изменения\" или \"существенная переработка\". "
+            "3. **Структурные изменения**:\n"
+            "   - Опиши, что модель добавила или изменила в структуре документа (шапка, заголовки разделов, выводы, перечни и т.п.).\n"
+            "4. **Новые факты**:\n"
+            "   - Отдельно укажи, появились ли новые факты, которых нет во входных данных. Если появились — перечисли их; если нет — так и напиши.\n"
+            "5. **Степень отличия выхода от входа**:\n"
+            "   - Оцени степень отличия выхода от входа: \"почти без изменений\", \"умеренные изменения\" или \"существенная переработка\". "
             "Если выход почти совпадает с входом, честно напиши, что модель практически ничего не изменила, и это может быть проблемой.\n"
             "Не придумывай новых фактов о пользователе или организации; опирайся только на system prompt, user content и ответ модели."
         )
@@ -623,7 +835,9 @@ class GroqChatClient:
             f"{response_text or ''}"
         )
 
-        max_chars = 4000
+        # Ограничиваем объём текста для анализа инструкций, чтобы экономить токены Groq.
+        # 2500 символов обычно достаточно, чтобы уловить суть промта и ответа модели.
+        max_chars = 2500
         if len(joined_text) > max_chars:
             joined_text = joined_text[:max_chars]
 
@@ -641,13 +855,25 @@ class GroqChatClient:
         }
 
         try:
-            body = await self._chat_completion_with_fallback(payload)
+            body = await self._chat_completion_with_fallback(payload, api_key=self.secondary_api_key)
             choices = body.get("choices") or []
             if not choices:
                 raise RuntimeError("Пустой ответ при анализе инструкций LLM")
             analysis_text = choices[0]["message"]["content"].strip()
 
             timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+            try:
+                model_label = self._get_short_model_label()
+            except Exception:  # pylint: disable=broad-except
+                model_label = getattr(self, "model", "") or "unknown-model"
+
+            if command_number is not None:
+                command_label = f"Команда {command_number}"
+            else:
+                command_label = "Команда ?"
+
+            debug_header = f"\n\n## {timestamp} {model_label} {command_label} DEBUG\n"
 
             # Подробный анализ в отдельном файле (если он настроен)
             if getattr(self, "debug_instructions_md_path", ""):
@@ -663,13 +889,25 @@ class GroqChatClient:
                 with open(self.debug_instructions_md_path, "a", encoding="utf-8") as f:
                     f.write("".join(parts))
 
-            # Краткий раздел "Рассуждение" в основном debug-файле (если он настроен)
+            # Краткий раздел "Рассуждение" и итоговый "Выход" в основном debug-файле (если он настроен)
             if getattr(self, "debug_md_path", ""):
                 try:
                     md_parts = [
-                        f"\n\n### РАССУЖДЕНИЕ: как ИИ применил инструкции ({timestamp})\n",
+                        debug_header,
+                        "\n### Вход\n",
+                        "```text\n",
+                        "=== SYSTEM PROMPT ===\n",
+                        system_prompt,
+                        "\n\n=== USER CONTENT ===\n",
+                        user_content,
+                        "\n```\n",
+                        "\n### Рассуждение\n",
                         "```text\n",
                         analysis_text,
+                        "\n```\n",
+                        "\n### Выход\n",
+                        "```text\n",
+                        response_text or "[no response]",
                         "\n```\n",
                     ]
                     os.makedirs(os.path.dirname(self.debug_md_path), exist_ok=True)
@@ -711,9 +949,20 @@ class GroqChatClient:
             if getattr(self, "debug_md_path", ""):
                 try:
                     md_parts = [
-                        f"\n\n### РАССУЖДЕНИЕ: как ИИ применил инструкции ({timestamp})\n",
+                        "\n### Вход\n",
+                        "```text\n",
+                        "=== SYSTEM PROMPT ===\n",
+                        system_prompt,
+                        "\n\n=== USER CONTENT ===\n",
+                        user_content,
+                        "\n```\n",
+                        "\n### Рассуждение\n",
                         "```text\n",
                         fallback_text,
+                        "\n```\n",
+                        "\n### Выход\n",
+                        "```text\n",
+                        response_text or "[no response]",
                         "\n```\n",
                     ]
                     os.makedirs(os.path.dirname(self.debug_md_path), exist_ok=True)
@@ -757,6 +1006,7 @@ class GroqChatClient:
             ],
         }
 
+        # Черновик по исходным документам всегда генерируем через основной ключ Groq.
         body = await self._chat_completion_with_fallback(payload)
         choices = body.get("choices") or []
         if not choices:
@@ -770,13 +1020,7 @@ class GroqChatClient:
             system_prompt=system_prompt,
             user_content=user_content,
             response_text=memo_text,
-        )
-
-        await self._debug_log_instruction_analysis(
-            title=f"Memo generation (mode={mode})",
-            system_prompt=system_prompt,
-            user_content=user_content,
-            response_text=memo_text,
+            skip_output=True,
         )
 
         return memo_text
@@ -798,18 +1042,46 @@ class GroqChatClient:
             "Если в промте предусмотрен раздел \"Приложение\" и/или тебе передан явный список приложений, в конце записки ОБЯЗАТЕЛЬНО создай раздел \"Приложение\". "
             "В этом разделе перечисли: (1) все исходные документы из переданного списка приложений (сохранить их названия), "
             "(2) все нормативные правовые акты (законы, постановления, ГОСТ и т.п.), на которые ты ссылаешься в тексте, с полным наименованием, номером и датой. "
-            "Не придумывай новые документы или НПА, которых нет во входных данных."
+            "Не придумывай новые документы или НПА, которых нет во входных данных. "
+            "Структура и оформление итоговой служебной записки должны соответствовать актуальному пользовательскому шаблону; "
+            "если твои внутренние привычки подсказывают старую форму записки, игнорируй их и следуй только текущему промту и шаблону."
         )
 
-        parts: list[str] = [
-            prompt_text.strip(),
-            "",
-            "Ниже приведены несколько связанных исходных документов по одной теме (1, 2, 3, ...).",
-            "Документы могут быть похожи, но не идентичны; они дополняют или уточняют друг друга.",
-            "При подготовке служебной записки учитывай все документы целиком и обращай внимание на различия между ними,",
-            "в том числе на разные даты, формулировки, ответы органов и иные уточнения.",
-            "",
-        ]
+        template_text = ""
+        template_path = get_user_template_path()
+        if template_path and os.path.isfile(template_path):
+            try:
+                with open(template_path, "rb") as f:
+                    data = f.read()
+                template_text = extract_docx_text(data) or ""
+            except Exception as exc:  # pylint: disable=broad-except
+                LOGGER.exception(
+                    "Не удалось прочитать пользовательский шаблон служебной записки из %s: %s",
+                    template_path,
+                    exc,
+                )
+
+        parts: list[str] = []
+        if template_text.strip():
+            parts.extend(
+                [
+                    "=== ПОЛЬЗОВАТЕЛЬСКИЙ ШАБЛОН СЛУЖЕБНОЙ ЗАПИСКИ (из папки USER) ===",
+                    template_text.strip(),
+                    "",
+                ]
+            )
+
+        parts.extend(
+            [
+                prompt_text.strip(),
+                "",
+                "Ниже приведены несколько связанных исходных документов по одной теме (1, 2, 3, ...).",
+                "Документы могут быть похожи, но не идентичны; они дополняют или уточняют друг друга.",
+                "При подготовке служебной записки учитывай все документы целиком и обращай внимание на различия между ними,",
+                "в том числе на разные даты, формулировки, ответы органов и иные уточнения.",
+                "",
+            ]
+        )
 
         for idx, text in enumerate(source_texts, start=1):
             if not text:
@@ -830,7 +1102,8 @@ class GroqChatClient:
             ],
         }
 
-        body = await self._chat_completion_with_fallback(payload)
+        # Шаг выравнивания структуры уводим на второй Groq-аккаунт.
+        body = await self._chat_completion_with_fallback(payload, api_key=self.secondary_api_key)
         choices = body.get("choices") or []
         if not choices:
             raise ValueError("Groq не вернул варианты ответа при генерации служебной записки по промту")
@@ -843,13 +1116,7 @@ class GroqChatClient:
             system_prompt=system_prompt,
             user_content=user_content,
             response_text=memo_text,
-        )
-
-        await self._debug_log_instruction_analysis(
-            title="Command1/2: initial memo draft",
-            system_prompt=system_prompt,
-            user_content=user_content,
-            response_text=memo_text,
+            skip_output=True,
         )
 
         return memo_text
@@ -893,13 +1160,7 @@ class GroqChatClient:
             system_prompt=system_prompt,
             user_content=user_content,
             response_text=fixed_text,
-        )
-
-        await self._debug_log_instruction_analysis(
-            title="Command1/2: structure enforcement",
-            system_prompt=system_prompt,
-            user_content=user_content,
-            response_text=fixed_text,
+            skip_output=True,
         )
 
         return fixed_text
@@ -948,6 +1209,7 @@ class GroqChatClient:
         }
 
         try:
+            # Уточнение по образцам выполняем через основной ключ Groq.
             body = await self._chat_completion_with_fallback(payload)
         except httpx.HTTPError as exc:  # noqa: PERF203
             LOGGER.warning(
@@ -968,13 +1230,7 @@ class GroqChatClient:
             system_prompt=system_prompt,
             user_content=user_content,
             response_text=refined_text,
-        )
-
-        await self._debug_log_instruction_analysis(
-            title="Memo refinement with user examples",
-            system_prompt=system_prompt,
-            user_content=user_content,
-            response_text=refined_text,
+            skip_output=True,
         )
 
         return refined_text
@@ -987,10 +1243,18 @@ class GroqChatClient:
         mode_label = "простая" if mode == "simple" else "сложная"
 
         system_prompt = (
-            "Ты опытный юрист, специализирующийся на подготовке и проверке служебных записок. "
+            "Ты опытный юрист и финальный редактор служебных записок. "
             "Твоя задача — проверить текст записки на юридическую корректность формулировок, ссылок на НПА, "
             "отсутствие внутренних противоречий и соответствие официально-деловому стилю. При необходимости "
-            "скорректируй формулировки, но не изменяй фактическое содержание и не придумывай новые факты."
+            "ты можешь ЗНАЧИТЕЛЬНО переработать текст: улучшить структуру, логику изложения и качество формулировок, "
+            "привести документ к образцовому уровню, но при этом не изменять фактическое содержание и не придумывать новые факты. "
+            "Используй уже упомянутые во входных материалах нормативные правовые акты (законы, постановления, ГОСТ и т.п.) "
+            "для усиления доказательной базы: в констатирующей части и выводах при необходимости добавляй ссылки на конкретные нормы "
+            "и короткие цитаты с указанием реквизитов НПА, если это повышает убедительность и точность текста. Не добавляй новые НПА, "
+            "которых нет во входных данных. Если черновик выглядит слабым, фрагментарным или противоречивым, перепиши его так, чтобы итоговый текст "
+            "выглядел как работа сильной модели, строго соблюдал требования промта и действующее законодательство РФ. Все предложения и мероприятия, "
+            "особенно в разделе 3.2, оформляй в сдержанной, нейтральной и рекомендательной форме (формулировки вроде 'целесообразно', "
+            "'представляется обоснованным', 'следует рассмотреть вопрос о ...')."
         )
 
         user_lines: list[str] = [
@@ -1040,18 +1304,19 @@ class GroqChatClient:
                 content = choices[0]["message"]["content"]
                 result_text = content.strip()
 
+                # Явно помечаем, какая модель использовалась на шаге юридической проверки,
+                # чтобы в заголовке debug-лога отображалась именно она (GPT120B), а не предыдущая 20B.
+                try:
+                    self.last_used_model = model_name
+                except Exception:  # pylint: disable=broad-except
+                    pass
+
                 self._debug_log_interaction(
                     title=f"Command1/2: legal quality check (mode={mode})",
                     system_prompt=system_prompt,
                     user_content=user_content,
                     response_text=result_text,
-                )
-
-                await self._debug_log_instruction_analysis(
-                    title=f"Command1/2: legal quality check (mode={mode})",
-                    system_prompt=system_prompt,
-                    user_content=user_content,
-                    response_text=result_text,
+                    skip_output=True,
                 )
 
                 return result_text
@@ -1073,8 +1338,24 @@ class GroqChatClient:
         system_prompt = (
             "Ты эксперт по подготовке докладов для руководства на основе служебных записок. "
             "Соблюдай предоставленный промт, структуру и стиль доклада. "
-            "Не придумывай фактов и источников, которых нет в исходных материалах."
+            "Не придумывай фактов и источников, которых нет в исходных материалах. "
+            "Структура и оформление итогового доклада должны соответствовать актуальному пользовательскому шаблону доклада; "
+            "если твои внутренние привычки подсказывают старую форму доклада, игнорируй их и следуй только текущему промту и шаблону."
         )
+
+        report_template_text = ""
+        report_template_path = get_report_template_path()
+        if report_template_path and os.path.isfile(report_template_path):
+            try:
+                with open(report_template_path, "rb") as f:
+                    data = f.read()
+                report_template_text = extract_docx_text(data) or ""
+            except Exception as exc:  # pylint: disable=broad-except
+                LOGGER.exception(
+                    "Не удалось прочитать пользовательский шаблон доклада из %s: %s",
+                    report_template_path,
+                    exc,
+                )
 
         cleaned_memo = (memo_text or "").strip()
         max_memo_chars = 12000
@@ -1086,14 +1367,26 @@ class GroqChatClient:
             )
             cleaned_memo = cleaned_memo[:max_memo_chars]
 
-        user_lines: list[str] = [
-            REPORT_PROMPT,
-            "",
-            "Ниже приведён текст служебной записки, на основе которой нужно подготовить доклад.",
-            "=== СЛУЖЕБНАЯ ЗАПИСКА ===",
-            cleaned_memo or "[Текст служебной записки отсутствует]",
-            "",
-        ]
+        user_lines: list[str] = []
+        if report_template_text.strip():
+            user_lines.extend(
+                [
+                    "=== ПОЛЬЗОВАТЕЛЬСКИЙ ШАБЛОН ДОКЛАДА (из папки USER) ===",
+                    report_template_text.strip(),
+                    "",
+                ]
+            )
+
+        user_lines.extend(
+            [
+                REPORT_PROMPT,
+                "",
+                "Ниже приведён текст служебной записки, на основе которой нужно подготовить доклад.",
+                "=== СЛУЖЕБНАЯ ЗАПИСКА ===",
+                cleaned_memo or "[Текст служебной записки отсутствует]",
+                "",
+            ]
+        )
 
         if extra_materials:
             cleaned_extra = extra_materials.strip()
@@ -1135,13 +1428,7 @@ class GroqChatClient:
             system_prompt=system_prompt,
             user_content=user_content,
             response_text=report_text,
-        )
-
-        await self._debug_log_instruction_analysis(
-            title="Command3: report generation from memo",
-            system_prompt=system_prompt,
-            user_content=user_content,
-            response_text=report_text,
+            skip_output=True,
         )
 
         return report_text
@@ -1276,13 +1563,6 @@ class GroqChatClient:
                     response_text=result_text,
                 )
 
-                await self._debug_log_instruction_analysis(
-                    title="Command4: Copilot2 document generation",
-                    system_prompt=system_prompt,
-                    user_content=user_content,
-                    response_text=result_text,
-                )
-
                 return result_text
             except httpx.HTTPStatusError as exc:  # noqa: PERF203
                 status_code = getattr(getattr(exc, "response", None), "status_code", None)
@@ -1333,6 +1613,68 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     await update.message.reply_text(
         "Просто пришлите голосовое сообщение или аудиофайл.\n"
         "Если ничего не происходит — проверьте настройки распознавания (LM Studio или GROQ_API_KEY)."
+    )
+
+
+async def debug_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Запустить анализ инструкций для последнего запуска команды 1/2/3/4.
+
+    Использование: /debug 1, /debug 2, /debug 3, /debug 4.
+    """
+
+    message = update.effective_message
+    if not message:
+        return
+
+    if not context.args:
+        await message.reply_text(
+            "Использование: /debug N, где N — номер команды (1, 2, 3 или 4).\n"
+            "Например: /debug 1 — анализ последнего запуска первой команды."
+        )
+        return
+
+    raw_arg = (context.args[0] or "").strip()
+    if raw_arg not in {"1", "2", "3", "4"}:
+        await message.reply_text("Номер команды должен быть 1, 2, 3 или 4.")
+        return
+
+    cmd_number = int(raw_arg)
+    cmd_key = f"cmd{cmd_number}"
+
+    chat_client = context.application.bot_data.get("chat_client")
+    if not chat_client or not hasattr(chat_client, "last_command_context"):
+        await message.reply_text(
+            "Анализ недоступен: backend чата не настроен или не поддерживает debug-контекст."
+        )
+        return
+
+    ctx = chat_client.last_command_context.get(cmd_key)  # type: ignore[attr-defined]
+    if not ctx:
+        await message.reply_text(
+            f"Не найден последний запуск Команды {cmd_number} для анализа. "
+            "Сначала выполните соответствующую команду, затем повторите /debug."
+        )
+        return
+
+    try:
+        await chat_client._debug_log_instruction_analysis(  # type: ignore[attr-defined]
+            title=ctx.get("title") or f"Command{cmd_number}: debug replay",
+            system_prompt=ctx.get("system_prompt") or "",
+            user_content=ctx.get("user_content") or "",
+            response_text=ctx.get("response_text") or "",
+            command_number=cmd_number,
+        )
+    except Exception as exc:  # pylint: disable=broad-except
+        LOGGER.exception("Не удалось выполнить debug-анализ для Команды %s: %s", cmd_number, exc)
+        await message.reply_text(
+            "Произошла техническая ошибка при обращении к LLM для анализа. "
+            "Подробности см. в логах приложения."
+        )
+        return
+
+    await message.reply_text(
+        f"Выполнен анализ последнего запуска Команды {cmd_number}. "
+        "Результат добавлен в debug-файлы (если они настроены в .env)."
     )
 
 
@@ -1486,6 +1828,30 @@ def get_user_template_path() -> Optional[str]:
 
     # 2) Первая найденная служебная записка в папке USER на рабочем столе
     base_dir = os.path.dirname(os.path.abspath(__file__))
+
+    user_folder = os.path.abspath(os.path.join(base_dir, "USER"))
+    if os.path.isdir(user_folder):
+        preferred_name = "«Шаблон Служебной записки».docx"
+        preferred_path = os.path.join(user_folder, preferred_name)
+        if os.path.isfile(preferred_path):
+            return preferred_path
+
+        for name in sorted(os.listdir(user_folder)):
+            lower = name.lower()
+            if not lower.endswith(".docx"):
+                continue
+            if "шаблон" in lower and "записк" in lower:
+                path = os.path.join(user_folder, name)
+                if os.path.isfile(path):
+                    return path
+
+        for name in sorted(os.listdir(user_folder)):
+            if not name.lower().endswith(".docx"):
+                continue
+            path = os.path.join(user_folder, name)
+            if os.path.isfile(path):
+                return path
+
     default_folder = os.path.abspath(os.path.join(base_dir, "..", "..", "USER"))
     if os.path.isdir(default_folder):
         candidates = [
@@ -1566,24 +1932,41 @@ def get_report_template_path() -> Optional[str]:
         if os.path.isfile(candidate):
             return candidate
 
-    candidate = os.path.join(base_dir, "USER", "USERДоклад_шаблон.docx")
-    if os.path.isfile(candidate):
-        return candidate
+    user_folder = os.path.abspath(os.path.join(base_dir, "USER"))
+    if os.path.isdir(user_folder):
+        preferred_name = "«Шаблон доклада».docx"
+        candidate = os.path.join(user_folder, preferred_name)
+        if os.path.isfile(candidate):
+            return candidate
+
+        for name in sorted(os.listdir(user_folder)):
+            lower = name.lower()
+            if not lower.endswith(".docx"):
+                continue
+            if "шаблон" in lower and "доклад" in lower:
+                path = os.path.join(user_folder, name)
+                if os.path.isfile(path):
+                    return path
 
     # Запасной вариант: стандартный файл "Доклад_шаблон.docx" в папке USER рядом с bot.py
-    candidate = os.path.join(base_dir, "USER", "Доклад_шаблон.docx")
+    candidate = os.path.join(user_folder, "Доклад_шаблон.docx")
     if os.path.isfile(candidate):
         return candidate
 
     # Ещё один запасной вариант: старая папка USER на рабочем столе (два уровня выше)
     legacy_folder = os.path.abspath(os.path.join(base_dir, "..", "..", "USER"))
-    legacy_candidate = os.path.join(legacy_folder, "USERДоклад_шаблон.docx")
-    if os.path.isfile(legacy_candidate):
-        return legacy_candidate
+    if os.path.isdir(legacy_folder):
+        legacy_candidate = os.path.join(legacy_folder, "«Шаблон доклада».docx")
+        if os.path.isfile(legacy_candidate):
+            return legacy_candidate
 
-    legacy_candidate = os.path.join(legacy_folder, "Доклад_шаблон.docx")
-    if os.path.isfile(legacy_candidate):
-        return legacy_candidate
+        legacy_candidate = os.path.join(legacy_folder, "USERДоклад_шаблон.docx")
+        if os.path.isfile(legacy_candidate):
+            return legacy_candidate
+
+        legacy_candidate = os.path.join(legacy_folder, "Доклад_шаблон.docx")
+        if os.path.isfile(legacy_candidate):
+            return legacy_candidate
 
     return None
 
@@ -1681,47 +2064,49 @@ def _auto_reference_paths_from_desktop(folder_name: str) -> list[str]:
 
 
 def _get_reference_paths_for_mode(mode: str) -> list[str]:
-    if mode == "simple":
-        env_name = "SIMPLE_MEMO_REFERENCE_FILES"
-    elif mode == "complex":
-        env_name = "COMPLEX_MEMO_REFERENCE_FILES"
-    else:
+    config = {
+        "simple": ("SIMPLE_MEMO_REFERENCE_FILES", 1, 10),
+        "complex": ("COMPLEX_MEMO_REFERENCE_FILES", 20, 29),
+        "report_simple": ("REPORT_SIMPLE_REFERENCE_FILES", 30, 39),
+        "report_complex": ("REPORT_COMPLEX_REFERENCE_FILES", 40, 49),
+    }.get(mode)
+    if not config:
         return []
 
+    env_name, num_min, num_max = config
+
     base_dir = os.path.dirname(os.path.abspath(__file__))
-    max_files = 10
+    max_files_per_mode = 10
 
     paths: list[str] = []
 
-    # 1) Автоматически добавляем все DOCX из папки DOC рядом с bot.py,
-    #    чтобы можно было просто менять файлы без правки .env.
     doc_dir = os.path.join(base_dir, "DOC")
     if os.path.isdir(doc_dir):
-        # Учитываем иерархию по цифровому префиксу в имени файла: 1_, 2_, 3_, ...
         doc_names = [
             name
             for name in os.listdir(doc_dir)
             if name.lower().endswith(".docx")
         ]
 
-        def _doc_sort_key(name: str) -> tuple[int, str]:
-            match = re.match(r"^(\d+)_", name)
-            if match:
-                try:
-                    return int(match.group(1)), name.lower()
-                except ValueError:
-                    return 10**9, name.lower()
-            return 10**9, name.lower()
+        doc_entries: list[tuple[int, str]] = []
+        for name in doc_names:
+            match = re.match(r"^(\d+)[\s._-]", name)
+            if not match:
+                continue
+            try:
+                number = int(match.group(1))
+            except ValueError:
+                continue
+            if num_min <= number <= num_max:
+                doc_entries.append((number, name))
 
-        for name in sorted(doc_names, key=_doc_sort_key):
+        for _, name in sorted(doc_entries, key=lambda item: (item[0], item[1].lower())):
             full = os.path.join(doc_dir, name)
             if full not in paths:
                 paths.append(full)
-            if len(paths) >= max_files:
+            if len(paths) >= max_files_per_mode:
                 break
 
-    # 2) Если в локальной папке DOC нет ни одного файла, пробуем учесть явные
-    #    пути из .env (отфильтровывая только реально существующие файлы).
     if not paths:
         raw = (os.getenv(env_name) or "").strip()
         if raw:
@@ -1730,17 +2115,77 @@ def _get_reference_paths_for_mode(mode: str) -> list[str]:
                 path = part
                 if not os.path.isabs(path):
                     path = os.path.join(base_dir, path)
-                if os.path.isfile(path) and path not in paths:
-                    paths.append(path)
-                if len(paths) >= max_files:
+                if not os.path.isfile(path) or path in paths:
+                    continue
+                basename = os.path.basename(path)
+                match = re.match(r"^(\d+)[\s._-]", basename)
+                if not match:
+                    LOGGER.warning(
+                        "Файл ссылочного документа %s из %s пропущен: отсутствует числовой префикс в имени",
+                        path,
+                        env_name,
+                    )
+                    continue
+                try:
+                    number = int(match.group(1))
+                except ValueError:
+                    LOGGER.warning(
+                        "Файл ссылочного документа %s из %s пропущен: не удалось прочитать числовой префикс",
+                        path,
+                        env_name,
+                    )
+                    continue
+                if not (num_min <= number <= num_max):
+                    LOGGER.warning(
+                        "Файл ссылочного документа %s из %s пропущен: ожидается числовой префикс в диапазоне %s–%s",
+                        path,
+                        env_name,
+                        num_min,
+                        num_max,
+                    )
+                    continue
+                paths.append(path)
+                if len(paths) >= max_files_per_mode:
                     break
 
     if paths:
-        return paths[:max_files]
+        return paths[:max_files_per_mode]
 
-    # 3) Запасной вариант для простой записки: старая папка на рабочем столе.
     if mode == "simple":
-        return _auto_reference_paths_from_desktop("исходные документы для 3й команды(простой)")
+        fallback = _auto_reference_paths_from_desktop("исходные документы для 3й команды(простой)")
+        filtered: list[str] = []
+        for full in fallback:
+            if not os.path.isfile(full):
+                continue
+            basename = os.path.basename(full)
+            match = re.match(r"^(\d+)[\s._-]", basename)
+            if not match:
+                LOGGER.warning(
+                    "Файл ссылочного документа %s из резервной папки пропущен: отсутствует числовой префикс в имени",
+                    full,
+                )
+                continue
+            try:
+                number = int(match.group(1))
+            except ValueError:
+                LOGGER.warning(
+                    "Файл ссылочного документа %s из резервной папки пропущен: не удалось прочитать числовой префикс",
+                    full,
+                )
+                continue
+            if not (num_min <= number <= num_max):
+                LOGGER.warning(
+                    "Файл ссылочного документа %s из резервной папки пропущен: ожидается числовой префикс в диапазоне %s–%s",
+                    full,
+                    num_min,
+                    num_max,
+                )
+                continue
+            filtered.append(full)
+            if len(filtered) >= max_files_per_mode:
+                break
+        if filtered:
+            return filtered
     return []
 
 
@@ -1770,16 +2215,34 @@ def load_user_example_texts(max_files: int = 3) -> list[str]:
                 candidate = os.path.abspath(os.path.join(base_dir, path))
                 if os.path.isfile(candidate):
                     path = candidate
+            # Игнорируем временные/lock-файлы Word вида ~$*.docx
+            base_name = os.path.basename(path)
+            if base_name.startswith("~$"):
+                continue
             paths.append(path)
     else:
         base_dir = os.path.dirname(os.path.abspath(__file__))
-        default_folder = os.path.abspath(os.path.join(base_dir, "..", "..", "USER"))
-        if os.path.isdir(default_folder):
-            for name in sorted(os.listdir(default_folder)):
-                if name.lower().endswith(".docx"):
-                    paths.append(os.path.join(default_folder, name))
-                    if len(paths) >= max_files:
-                        break
+        candidate_folders = [
+            os.path.abspath(os.path.join(base_dir, "USER")),
+            os.path.abspath(os.path.join(base_dir, "..", "..", "USER")),
+        ]
+        for folder in candidate_folders:
+            if not os.path.isdir(folder):
+                continue
+            for name in sorted(os.listdir(folder)):
+                # Игнорируем временные/lock-файлы Word
+                if name.startswith("~$"):
+                    continue
+                lower = name.lower()
+                if not lower.endswith(".docx"):
+                    continue
+                if "доклад" in lower:
+                    continue
+                paths.append(os.path.join(folder, name))
+                if len(paths) >= max_files:
+                    break
+            if len(paths) >= max_files:
+                break
 
     texts: list[str] = []
     for path in paths[:max_files]:
@@ -1798,7 +2261,7 @@ def load_user_example_texts(max_files: int = 3) -> list[str]:
     return texts
 
 
-def load_report_extra_materials(max_files: int = 5) -> str:
+def load_report_extra_materials(mode: Optional[str] = None, max_files: int = 5) -> str:
     """Загрузить тексты дополнительных материалов (в т.ч. интернет-источников) для доклада.
 
     Источники берутся в следующем порядке:
@@ -1806,11 +2269,14 @@ def load_report_extra_materials(max_files: int = 5) -> str:
     2) Папка USER рядом с bot.py (для новой структуры проекта).
     3) Старая папка USER на один уровень выше рабочего стола (совместимость).
     """
+    base_dir = os.path.dirname(os.path.abspath(__file__))
+
+    doc_paths: list[str] = []
+    if mode:
+        doc_paths = _get_reference_paths_for_mode(mode)
 
     raw = (os.getenv("REPORT_EXTRA_FILES") or "").strip()
-    paths: list[str] = []
-
-    base_dir = os.path.dirname(os.path.abspath(__file__))
+    extra_paths: list[str] = []
 
     if raw:
         parts = [p.strip() for p in re.split(r"[;,]", raw) if p.strip()]
@@ -1820,23 +2286,20 @@ def load_report_extra_materials(max_files: int = 5) -> str:
                 candidate = os.path.abspath(os.path.join(base_dir, path))
                 if os.path.isfile(candidate):
                     path = candidate
-            paths.append(path)
+            extra_paths.append(path)
     else:
-        # Попытка 1: новая папка USER рядом с ботом
         user_folder = os.path.abspath(os.path.join(base_dir, "USER"))
         if os.path.isdir(user_folder):
             for name in sorted(os.listdir(user_folder)):
                 if not name.lower().endswith(".docx"):
                     continue
-                # Игнорируем сам шаблон доклада, он не является источником
                 if "шаблон" in name.lower():
                     continue
-                paths.append(os.path.join(user_folder, name))
-                if len(paths) >= max_files:
+                extra_paths.append(os.path.join(user_folder, name))
+                if len(extra_paths) >= max_files:
                     break
 
-        # Попытка 2: старая папка USER на рабочем столе (два уровня выше)
-        if not paths:
+        if not extra_paths:
             legacy_folder = os.path.abspath(os.path.join(base_dir, "..", "..", "USER"))
             if os.path.isdir(legacy_folder):
                 for name in sorted(os.listdir(legacy_folder)):
@@ -1844,12 +2307,17 @@ def load_report_extra_materials(max_files: int = 5) -> str:
                         continue
                     if "шаблон" in name.lower():
                         continue
-                    paths.append(os.path.join(legacy_folder, name))
-                    if len(paths) >= max_files:
+                    extra_paths.append(os.path.join(legacy_folder, name))
+                    if len(extra_paths) >= max_files:
                         break
 
+    all_paths: list[str] = []
+    for path in doc_paths + extra_paths:
+        if path not in all_paths:
+            all_paths.append(path)
+
     materials: list[str] = []
-    for idx, path in enumerate(paths[:max_files], start=1):
+    for idx, path in enumerate(all_paths, start=1):
         if not os.path.isfile(path):
             LOGGER.warning("Файл дополнительного материала для доклада не найден: %s", path)
             continue
@@ -1868,7 +2336,6 @@ def load_report_extra_materials(max_files: int = 5) -> str:
 
     combined = "\n\n".join(materials).strip()
 
-    # Ограничиваем объём дополнительных материалов, чтобы не выйти за лимит модели
     max_extra_chars = 8000
     if len(combined) > max_extra_chars:
         LOGGER.warning(
@@ -2271,6 +2738,9 @@ async def process_simple_doc(
         )
         return False
 
+    # Сбрасываем счётчики токенов перед запуском основной логики команды 1.
+    chat_client.reset_usage_counters()
+
     text = precomputed_text if precomputed_text is not None else extract_docx_text(document_bytes)
     await message.reply_text("Обрабатываю документ и формирую простую служебную записку по вашему документу, подождите...")
     source_texts = [text]
@@ -2328,6 +2798,31 @@ async def process_simple_doc(
     # переключаться между моделями Groq (лимит, списанная модель и т.п.).
     for warning in chat_client.consume_model_warnings():
         await message.reply_text(warning)
+
+    # Сообщаем пользователю расход токенов для Команды 1 (режим базы DOC).
+    try:
+        usage = chat_client.get_usage_counters()
+        total = usage.get("total_tokens", 0)
+        prompt = usage.get("prompt_tokens", 0)
+        completion = usage.get("completion_tokens", 0)
+        await message.reply_text(
+            f"Команда 1 (база DOC): израсходовано токенов Groq — всего: {total}, промт: {prompt}, ответ: {completion}."
+        )
+    except Exception:  # pylint: disable=broad-except
+        LOGGER.exception("Не удалось отправить информацию об использовании токенов для Команды 1 (база DOC)")
+
+    # Сообщаем пользователю, сколько токенов израсходовано на выполнение Команды 1.
+    try:
+        usage = chat_client.get_usage_counters()
+        total = usage.get("total_tokens", 0)
+        prompt = usage.get("prompt_tokens", 0)
+        completion = usage.get("completion_tokens", 0)
+        await message.reply_text(
+            f"Команда 1: израсходовано токенов Groq — всего: {total}, промт: {prompt}, ответ: {completion}."
+        )
+    except Exception:  # pylint: disable=broad-except
+        LOGGER.exception("Не удалось отправить информацию об использовании токенов для Команды 1")
+
     return True
 
 
@@ -2346,6 +2841,9 @@ async def process_complex_doc(
             "Генерация служебной записки недоступна (chat backend не настроен). Попробуйте позже."
         )
         return False
+
+    # Сбрасываем счётчики токенов перед запуском основной логики команды 2.
+    chat_client.reset_usage_counters()
 
     text = precomputed_text if precomputed_text is not None else extract_docx_text(document_bytes)
     await message.reply_text("Обрабатываю документ и формирую сложную служебную записку по вашему документу, подождите...")
@@ -2400,6 +2898,19 @@ async def process_complex_doc(
 
     for warning in chat_client.consume_model_warnings():
         await message.reply_text(warning)
+
+    # Сообщаем пользователю, сколько токенов израсходовано на выполнение Команды 2.
+    try:
+        usage = chat_client.get_usage_counters()
+        total = usage.get("total_tokens", 0)
+        prompt = usage.get("prompt_tokens", 0)
+        completion = usage.get("completion_tokens", 0)
+        await message.reply_text(
+            f"Команда 2: израсходовано токенов Groq — всего: {total}, промт: {prompt}, ответ: {completion}."
+        )
+    except Exception:  # pylint: disable=broad-except
+        LOGGER.exception("Не удалось отправить информацию об использовании токенов для Команды 2")
+
     return True
 
 
@@ -2413,11 +2924,14 @@ async def process_simple_db_memo(message, context: ContextTypes.DEFAULT_TYPE) ->
         )
         return
 
+    # Сбрасываем счётчики токенов перед запуском Команды 1 (режим базы DOC).
+    chat_client.reset_usage_counters()
+
     reference_texts = load_reference_texts_for_mode("simple")
     if not reference_texts:
         await message.reply_text(
-            "Не найдены исходные DOCX-документы для простой записки. "
-            "Укажите пути в переменной SIMPLE_MEMO_REFERENCE_FILES в файле .env."
+            "Не найдены исходные DOCX-документы для простой записки с номерами 1–10 в папке DOC "
+            "или в списке SIMPLE_MEMO_REFERENCE_FILES. Проверьте нумерацию файлов и повторите попытку."
         )
         return
 
@@ -2504,11 +3018,15 @@ async def process_complex_db_memo(message, context: ContextTypes.DEFAULT_TYPE) -
         )
         return
 
-    reference_texts = load_reference_texts_for_mode("complex") or load_reference_texts_for_mode("simple")
+    # Сбрасываем счётчики токенов перед запуском Команды 2 (режим базы DOC).
+    chat_client.reset_usage_counters()
+
+    reference_texts = load_reference_texts_for_mode("complex")
     if not reference_texts:
         await message.reply_text(
-            "Не найдены исходные DOCX-документы для сложной записки. "
-            "Укажите пути в переменных COMPLEX_MEMO_REFERENCE_FILES или SIMPLE_MEMO_REFERENCE_FILES в файле .env."
+            "Не найдены исходные DOCX-документы для сложной записки с номерами 20–29 в папке DOC "
+            "или в списке COMPLEX_MEMO_REFERENCE_FILES. Документы диапазона 1–10, уже использованные для простой записки, "
+            "повторно не используются. Проверьте нумерацию файлов и повторите попытку."
         )
         return
 
@@ -2516,7 +3034,7 @@ async def process_complex_db_memo(message, context: ContextTypes.DEFAULT_TYPE) -
         "Формирую сложную служебную записку по базе исходных документов, подождите..."
     )
 
-    appendix_info = build_reference_appendix_list_for_mode("complex") or build_reference_appendix_list_for_mode("simple")
+    appendix_info = build_reference_appendix_list_for_mode("complex")
 
     # Базовый черновик по промту с явным списком приложений
     memo_text = await chat_client.generate_prompted_memo(
@@ -2584,6 +3102,18 @@ async def process_complex_db_memo(message, context: ContextTypes.DEFAULT_TYPE) -
     for warning in chat_client.consume_model_warnings():
         await message.reply_text(warning)
 
+    # Сообщаем пользователю расход токенов для Команды 2 (режим базы DOC).
+    try:
+        usage = chat_client.get_usage_counters()
+        total = usage.get("total_tokens", 0)
+        prompt = usage.get("prompt_tokens", 0)
+        completion = usage.get("completion_tokens", 0)
+        await message.reply_text(
+            f"Команда 2 (база DOC): израсходовано токенов Groq — всего: {total}, промт: {prompt}, ответ: {completion}."
+        )
+    except Exception:  # pylint: disable=broad-except
+        LOGGER.exception("Не удалось отправить информацию об использовании токенов для Команды 2 (база DOC)")
+
 
 async def send_memo_template(message, mode: str) -> None:
     """Отправить заранее подготовленный шаблон служебной записки пользователю."""
@@ -2613,6 +3143,9 @@ async def process_report_from_last_memo(message, context: ContextTypes.DEFAULT_T
         )
         return
 
+    # Сбрасываем счётчики токенов перед запуском Команды 3.
+    chat_client.reset_usage_counters()
+
     last_memo = (context.user_data.get("last_memo_text") or "").strip()
     if not last_memo:
         await message.reply_text(
@@ -2621,7 +3154,10 @@ async def process_report_from_last_memo(message, context: ContextTypes.DEFAULT_T
         )
         return
 
-    extra_materials = load_report_extra_materials()
+    # Для доклада по последней служебной записке используем дополнительные материалы
+    # из диапазона документов 30–39 (режим "report_simple") и, при наличии,
+    # пользовательские файлы/источники.
+    extra_materials = load_report_extra_materials(mode="report_simple")
 
     if extra_materials:
         await message.reply_text(
@@ -2648,6 +3184,18 @@ async def process_report_from_last_memo(message, context: ContextTypes.DEFAULT_T
     for warning in chat_client.consume_model_warnings():
         await message.reply_text(warning)
 
+    # Сообщаем пользователю расход токенов для Команды 3.
+    try:
+        usage = chat_client.get_usage_counters()
+        total = usage.get("total_tokens", 0)
+        prompt = usage.get("prompt_tokens", 0)
+        completion = usage.get("completion_tokens", 0)
+        await message.reply_text(
+            f"Команда 3: израсходовано токенов Groq — всего: {total}, промт: {prompt}, ответ: {completion}."
+        )
+    except Exception:  # pylint: disable=broad-except
+        LOGGER.exception("Не удалось отправить информацию об использовании токенов для Команды 3")
+
 
 async def process_copilot2_from_last_memo(message, context: ContextTypes.DEFAULT_TYPE) -> None:
     chat_client: Optional[GroqChatClient] = context.application.bot_data.get("chat_client")
@@ -2656,6 +3204,9 @@ async def process_copilot2_from_last_memo(message, context: ContextTypes.DEFAULT
             "Генерация документов по сценарию Promp Capilot_2 недоступна (chat backend не настроен). Попробуйте позже."
         )
         return
+
+    # Сбрасываем счётчики токенов перед запуском Команды 4.
+    chat_client.reset_usage_counters()
 
     last_report = (context.user_data.get("last_report_text") or "").strip()
     if not last_report:
@@ -2743,7 +3294,11 @@ async def process_copilot2_from_last_memo(message, context: ContextTypes.DEFAULT
     web_source_count = 0
     if web_query:
         web_materials, web_source_count = await fetch_web_search_materials(web_query)
-    extra_files = load_report_extra_materials()
+
+    # Для сценария сложного доклада (Команда 4) используем дополнительные документы
+    # из диапазона 40–49 (режим "report_complex") и, при наличии, пользовательские
+    # файлы/источники из USER/REPORT_EXTRA_FILES.
+    extra_files = load_report_extra_materials(mode="report_complex")
 
     extra_parts: list[str] = []
     if extra_files:
@@ -2779,6 +3334,18 @@ async def process_copilot2_from_last_memo(message, context: ContextTypes.DEFAULT
 
     for warning in chat_client.consume_model_warnings():
         await message.reply_text(warning)
+
+    # Сообщаем пользователю расход токенов для Команды 4.
+    try:
+        usage = chat_client.get_usage_counters()
+        total = usage.get("total_tokens", 0)
+        prompt = usage.get("prompt_tokens", 0)
+        completion = usage.get("completion_tokens", 0)
+        await message.reply_text(
+            f"Команда 4: израсходовано токенов Groq — всего: {total}, промт: {prompt}, ответ: {completion}."
+        )
+    except Exception:  # pylint: disable=broad-except
+        LOGGER.exception("Не удалось отправить информацию об использовании токенов для Команды 4")
 
 
 async def _start_memo(update: Update, context: ContextTypes.DEFAULT_TYPE, mode: str) -> None:
@@ -3076,13 +3643,18 @@ def main() -> None:
     else:
         asr_client = LMStudioClient(base_url=asr_settings["base_url"], model=asr_settings["model"])
 
-    # Chat-клиент для генерации служебных записок (использует тот же GROQ_API_KEY)
+    # Chat-клиент для генерации служебных записок (использует основной GROQ_API_KEY
+    # и, при наличии, дополнительный GROQ_API_KEY_SECONDARY для части шагов,
+    # чтобы распределять минутные лимиты по двум аккаунтам Groq).
     chat_client: Optional[GroqChatClient] = None
     groq_api_key = os.getenv("GROQ_API_KEY")
     if groq_api_key:
         groq_base_url = os.getenv("GROQ_BASE_URL", "https://api.groq.com/openai/v1").rstrip("/")
         chat_model = os.getenv("GROQ_CHAT_MODEL", "llama-3.3-70b-versatile")
         legal_model = os.getenv("GROQ_LEGAL_MODEL") or None
+
+        # Второй ключ Groq для распределения нагрузки (необязательный).
+        groq_api_key_secondary = os.getenv("GROQ_API_KEY_SECONDARY") or None
 
         # Fallback-модели для случаев, когда основная модель (например, llama-3.3-70b-versatile)
         # упирается в лимиты (429) или становится недоступна. Задаются через
@@ -3102,6 +3674,7 @@ def main() -> None:
             model=chat_model,
             legal_model=legal_model,
             fallback_models=fallback_models,
+            secondary_api_key=groq_api_key_secondary,
         )
 
     application = (
@@ -3117,6 +3690,7 @@ def main() -> None:
 
     application.add_handler(CommandHandler("start", start))
     application.add_handler(CommandHandler("help", help_command))
+    application.add_handler(CommandHandler("debug", debug_command))
     application.add_handler(CommandHandler("memo_menu", memo_menu))
     application.add_handler(CommandHandler("memo_simple", memo_simple))
     application.add_handler(CommandHandler("memo_complex", memo_complex))
